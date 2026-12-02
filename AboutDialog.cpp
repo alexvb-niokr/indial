@@ -49,33 +49,33 @@ void show_about(
 
     gtk_about_dialog_set_program_name(
         GTK_ABOUT_DIALOG(dialog),
-        "ИНДИАЛ: ИНтеллектуализированный ДИАЛоговый обработчик BMP-изображений"
+        "ИНДИАЛ: ИНтеллектуализированный ДИАЛоговый\nобработчик BMP-изображений"
     );
 
 
     gtk_about_dialog_set_version(
         GTK_ABOUT_DIALOG(dialog),
-        "1.0"
+        "V 2.0"
     );
 
 
-    gtk_about_dialog_set_comments(
+    /*gtk_about_dialog_set_comments(
         GTK_ABOUT_DIALOG(dialog),
         "Программа для загрузки, "
         "бинаризации и предварительной "
         "обработки BMP-изображений."
-    );
+    );*/
 
 
     gtk_about_dialog_set_website(
         GTK_ABOUT_DIALOG(dialog),
-        "https://github.com/"
+        "https://github.com/alexvb-niokr/indial"
     );
 
 
     gtk_about_dialog_set_website_label(
         GTK_ABOUT_DIALOG(dialog),
-        "Проект"
+        "GitHub"
     );
 
 

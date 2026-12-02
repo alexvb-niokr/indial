@@ -26,7 +26,7 @@ static GtkWidget* create_app_brand()
         40
     );*/
 
-    GtkWidget* label = gtk_label_new("Программа моделирования и визуализации электромагнитных явлений ИНДИАЛ");
+    GtkWidget* label = gtk_label_new("ИНДИАЛ: программа предварительной обработки BMP-изображений и подготовки данных для моделирования");
 
     gtk_widget_set_valign(
         label,
