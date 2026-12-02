@@ -1,0 +1,2075 @@
+#include <gtk/gtk.h>
+
+#include "BinaryImage.h"
+#include <filesystem>
+#include <memory>
+
+#include "BmpImage.h"
+
+#include <cstdint>
+#include <vector>
+#include <chrono>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
+#include <string>
+
+#include <utility>
+
+
+
+struct AppData
+{
+    GtkWidget* window;
+    GtkWidget* picture;
+    GtkWidget* scrolled;
+    GtkWidget* statusLabel;
+
+    std::unique_ptr<BmpImage> currentImage;
+    BinaryImage binaryImage;
+
+    BinaryImage filteredImage;
+
+    std::string currentFilePath;
+
+    std::string currentStage = "binarized";
+};
+
+void open_bmp(AppData* app);
+void save_matrix(AppData* app);
+void binarize_image(AppData* app);
+void invert_image(AppData* app);
+void remove_noise(AppData* app);
+void thin_image(AppData* app);
+void show_about(AppData* app);
+
+
+static GtkWidget* create_main_menu(
+    AppData* app
+)
+{
+    // --------------------------------------------------------
+    // Главное меню
+    // --------------------------------------------------------
+
+    GMenu* menu =
+        g_menu_new();
+
+
+    // ========================================================
+    // Файл
+    // ========================================================
+
+    GMenu* file_menu =
+        g_menu_new();
+
+
+    g_menu_append(
+        file_menu,
+        "Открыть BMP...",
+        "app.open"
+    );
+
+    g_menu_append(
+        file_menu,
+        "Открыть матрицу из файла...",
+        "app.open_matrix"
+    );
+
+
+    g_menu_append(
+        file_menu,
+        "Сохранить матрицу...",
+        "app.save"
+    );
+
+
+    g_menu_append(
+        file_menu,
+        "Выход",
+        "app.exit"
+    );
+
+
+    g_menu_append_submenu(
+        menu,
+        "Файл",
+        G_MENU_MODEL(file_menu)
+    );
+
+
+    // ========================================================
+    // Инструменты
+    // ========================================================
+
+    GMenu* tools_menu =
+        g_menu_new();
+
+
+    g_menu_append(
+        tools_menu,
+        "Бинаризовать",
+        "app.binarize"
+    );
+
+
+    // --------------------------------------------------------
+    // Подменю "Предварительная обработка"
+    // --------------------------------------------------------
+
+    GMenu* preprocessing_menu =
+        g_menu_new();
+
+
+    g_menu_append(
+        preprocessing_menu,
+        "Инверсия",
+        "app.invert"
+    );
+
+
+    g_menu_append(
+        preprocessing_menu,
+        "Удаление шума",
+        "app.remove_noise"
+    );
+
+
+    g_menu_append(
+        preprocessing_menu,
+        "Утоньшение линий",
+        "app.thinning"
+    );
+
+
+    g_menu_append_submenu(
+        tools_menu,
+        "Предварительная обработка",
+        G_MENU_MODEL(preprocessing_menu)
+    );
+
+
+    g_menu_append(
+        tools_menu,
+        "Тест",
+        "app.test"
+    );
+
+
+    g_menu_append_submenu(
+        menu,
+        "Инструменты",
+        G_MENU_MODEL(tools_menu)
+    );
+
+
+    // ========================================================
+    // О программе
+    // ========================================================
+
+    GMenu* about_menu =
+        g_menu_new();
+
+
+    g_menu_append(
+        about_menu,
+        "О программе...",
+        "app.about"
+    );
+
+
+    g_menu_append_submenu(
+        menu,
+        "О программе",
+        G_MENU_MODEL(about_menu)
+    );
+
+
+    // ========================================================
+    // Создаём GtkPopoverMenuBar
+    // ========================================================
+
+    GtkWidget* menu_bar =
+        gtk_popover_menu_bar_new_from_model(
+            G_MENU_MODEL(menu)
+        );
+
+
+    // --------------------------------------------------------
+    // Освобождаем модели меню
+    // --------------------------------------------------------
+
+    g_object_unref(preprocessing_menu);
+    g_object_unref(tools_menu);
+    g_object_unref(file_menu);
+    g_object_unref(about_menu);
+    g_object_unref(menu);
+
+
+    return menu_bar;
+}
+
+
+
+void set_status(
+    AppData* app,
+    const std::string& message
+)
+{
+    gtk_label_set_text(
+        GTK_LABEL(app->statusLabel),
+        message.c_str()
+    );
+
+    // Чтобы GTK успел отобразить сообщение
+    // перед началом следующей операции.
+    while (g_main_context_pending(nullptr))
+    {
+        g_main_context_iteration(
+            nullptr,
+            false
+        );
+    }
+}
+
+
+
+// ------------------------------------------------------------
+// Показываем BMP
+// ------------------------------------------------------------
+
+static void show_bmp(
+    AppData* app,
+    const BmpImage& bmp
+)
+{
+    int width = bmp.width();
+    int height = bmp.height();
+
+    const std::vector<uint8_t>& pixels =
+        bmp.pixels();
+
+    // GdkTexture использует данные после выхода
+    // из этой функции, поэтому создаём отдельную копию.
+    auto* data =
+        new std::vector<uint8_t>(pixels);
+
+    GBytes* bytes =
+        g_bytes_new_with_free_func(
+            data->data(),
+            data->size(),
+
+            [](gpointer user_data)
+            {
+                delete static_cast<
+                    std::vector<uint8_t>*
+                >(user_data);
+            },
+
+            data
+        );
+
+
+    GdkTexture* texture =
+        gdk_memory_texture_new(
+            width,
+            height,
+
+            // RGBA, alpha = 255
+            GDK_MEMORY_R8G8B8A8,
+
+            bytes,
+
+            static_cast<gsize>(width) * 4
+        );
+
+
+    g_bytes_unref(bytes);
+
+
+    // Передаём texture в GtkPicture.
+    gtk_picture_set_paintable(
+        GTK_PICTURE(app->picture),
+        GDK_PAINTABLE(texture)
+    );
+
+
+    // Изображение сохраняет пропорции.
+    gtk_picture_set_content_fit(
+        GTK_PICTURE(app->picture),
+        GTK_CONTENT_FIT_CONTAIN
+    );
+
+
+    // Разрешаем картинке занимать доступное пространство.
+    gtk_widget_set_hexpand(
+        app->picture,
+        TRUE
+    );
+
+    gtk_widget_set_vexpand(
+        app->picture,
+        TRUE
+    );
+
+    set_status(
+        app,
+        "Готово: BMP загружен (" +
+        std::to_string(width) +
+        " × " +
+        std::to_string(height) +
+        ")"
+    );
+
+
+    g_object_unref(texture);
+}
+
+
+
+// ------------------------------------------------------------
+// Результат открытия файла
+// ------------------------------------------------------------
+
+static void open_file_finished(
+    GObject* source_object,
+    GAsyncResult* result,
+    gpointer user_data
+)
+{
+    AppData* app =
+        static_cast<AppData*>(user_data);
+
+    GtkFileDialog* dialog =
+        GTK_FILE_DIALOG(source_object);
+
+    GError* error = nullptr;
+
+
+    GFile* file =
+        gtk_file_dialog_open_finish(
+            dialog,
+            result,
+            &error
+        );
+
+
+    // Пользователь нажал Cancel
+    if (!file)
+    {
+        if (error)
+        {
+            g_error_free(error);
+        }
+
+        g_object_unref(dialog);
+
+        return;
+    }
+
+
+    char* path =
+        g_file_get_path(file);
+
+
+    // Загружаем BMP нашим reader'ом.
+    BmpImage bmp;
+
+
+    if (!bmp.load(path))
+    {
+        GtkAlertDialog* alert =
+            gtk_alert_dialog_new(
+                "Не удалось загрузить BMP."
+            );
+
+        gtk_alert_dialog_show(
+            alert,
+            GTK_WINDOW(app->window)
+        );
+
+        g_object_unref(alert);
+
+        g_free(path);
+        g_object_unref(file);
+        g_object_unref(dialog);
+
+        return;
+    }
+
+
+    g_print(
+        "BMP загружен: %d x %d\n",
+        bmp.width(),
+        bmp.height()
+    );
+
+
+    // Показываем изображение.
+    app->currentImage =
+        std::make_unique<BmpImage>(std::move(bmp));
+
+    app->currentFilePath = path;
+
+    show_bmp(app, *app->currentImage);
+
+
+    g_free(path);
+    g_object_unref(file);
+    g_object_unref(dialog);
+}
+
+
+// ------------------------------------------------------------
+// Кнопка "Открыть BMP"
+// ------------------------------------------------------------
+
+
+void open_bmp(AppData* app)
+{
+    set_status(
+        app,
+        "Открытие BMP..."
+    );
+
+    GtkFileDialog* dialog =
+        gtk_file_dialog_new();
+
+
+    // Фильтр BMP
+    GtkFileFilter* filter =
+        gtk_file_filter_new();
+
+
+    gtk_file_filter_set_name(
+        filter,
+        "BMP images"
+    );
+
+
+    gtk_file_filter_add_pattern(
+        filter,
+        "*.bmp"
+    );
+
+    gtk_file_filter_add_pattern(
+        filter,
+        "*.BMP"
+    );
+
+
+    GListStore* filters =
+        g_list_store_new(
+            GTK_TYPE_FILE_FILTER
+        );
+
+
+    g_list_store_append(
+        filters,
+        filter
+    );
+
+
+    gtk_file_dialog_set_filters(
+        dialog,
+        G_LIST_MODEL(filters)
+    );
+
+
+    g_object_unref(filter);
+    g_object_unref(filters);
+
+
+    gtk_file_dialog_open(
+        dialog,
+        GTK_WINDOW(app->window),
+        nullptr,
+        open_file_finished,
+        app
+    );
+}
+
+static void on_open_clicked(
+    GtkButton* button,
+    gpointer user_data
+)
+{
+    AppData* app =
+        static_cast<AppData*>(user_data);
+
+	open_bmp(app);
+}
+
+void on_open_action(
+    GSimpleAction*,
+    GVariant*,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    open_bmp(app);
+}
+
+void show_binary_image(
+    AppData* app
+)
+{
+  
+
+    int width = app->binaryImage.width();
+    int height = app->binaryImage.height();
+
+    if (width <= 0 || height <= 0)
+        return;
+
+    std::vector<uint8_t> pixels(
+        static_cast<size_t>(width) *
+        static_cast<size_t>(height) *
+        4
+    );
+
+    for (int y = 0; y < height; ++y)
+    {
+        for (int x = 0; x < width; ++x)
+        {
+            uint8_t value =
+                app->binaryImage.get(x, y);
+
+            uint8_t color =
+                value == 0 ? 255 : 0;
+
+            size_t index =
+                (
+                    static_cast<size_t>(y) *
+                    static_cast<size_t>(width) +
+                    static_cast<size_t>(x)
+                    ) * 4;
+
+            pixels[index + 0] = color;
+            pixels[index + 1] = color;
+            pixels[index + 2] = color;
+            pixels[index + 3] = 255;
+        }
+    }
+
+    GBytes* bytes = g_bytes_new(
+        pixels.data(),
+        pixels.size()
+    );
+
+    GdkTexture* texture =
+        gdk_memory_texture_new(
+            width,
+            height,
+            GDK_MEMORY_R8G8B8A8,
+            bytes,
+            static_cast<size_t>(width) * 4
+        );
+
+    gtk_picture_set_paintable(
+        GTK_PICTURE(app->picture),
+        GDK_PAINTABLE(texture)
+    );
+
+    gtk_widget_set_visible(
+        app->picture,
+        TRUE
+    );
+
+    
+
+    g_object_unref(texture);
+    g_bytes_unref(bytes);
+}
+
+void show_filtered_image(
+    AppData* app
+)
+{
+    int width =
+        app->filteredImage.width();
+
+    int height =
+        app->filteredImage.height();
+
+    if (width <= 0 || height <= 0)
+        return;
+
+    std::vector<uint8_t> pixels(
+        static_cast<size_t>(width) *
+        static_cast<size_t>(height) *
+        4
+    );
+
+    for (int y = 0; y < height; ++y)
+    {
+        for (int x = 0; x < width; ++x)
+        {
+            uint8_t value =
+                app->filteredImage.get(x, y);
+
+            uint8_t color =
+                value == 0 ? 255 : 0;
+
+            size_t index =
+                (
+                    static_cast<size_t>(y) *
+                    static_cast<size_t>(width) +
+                    static_cast<size_t>(x)
+                    ) * 4;
+
+            pixels[index + 0] = color;
+            pixels[index + 1] = color;
+            pixels[index + 2] = color;
+            pixels[index + 3] = 255;
+        }
+    }
+
+    GBytes* bytes =
+        g_bytes_new(
+            pixels.data(),
+            pixels.size()
+        );
+
+    GdkTexture* texture =
+        gdk_memory_texture_new(
+            width,
+            height,
+            GDK_MEMORY_R8G8B8A8,
+            bytes,
+            static_cast<size_t>(width) * 4
+        );
+
+    gtk_picture_set_paintable(
+        GTK_PICTURE(app->picture),
+        GDK_PAINTABLE(texture)
+    );
+
+    gtk_widget_set_visible(
+        app->picture,
+        TRUE
+    );
+
+    g_object_unref(texture);
+    g_bytes_unref(bytes);
+}
+
+void binarize_image(AppData* app)
+{
+    if (!app->currentImage)
+    {
+        set_status(
+            app,
+            "Ошибка: сначала откройте BMP"
+        );
+
+        return;
+    }
+
+    set_status(
+        app,
+        "Бинаризация изображения..."
+    );
+
+
+    if (!app->binaryImage.createFromBmp(
+        *app->currentImage))
+    {
+        set_status(
+            app,
+            "Ошибка: не удалось выполнить бинаризацию"
+        );
+
+        return;
+    }
+
+    // Показываем бинаризированное изображение
+    // вместо исходного BMP.
+    show_binary_image(app);
+
+    app->currentStage = "binarized";
+    auto components =
+        app->binaryImage.findComponents();
+
+    set_status(
+        app,
+        "Готово: бинаризация выполнена, компонент: " +
+        std::to_string(components.size())
+    );
+}
+
+
+
+void on_binarize_clicked(
+    GtkWidget* ,
+    gpointer user_data
+)
+{
+    AppData* app =
+        static_cast<AppData*>(user_data);
+
+    binarize_image(app);
+}
+
+void on_binarize_action(
+    GSimpleAction*,
+    GVariant*,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    binarize_image(app);
+}
+
+void invert_image(AppData* app)
+{
+    if (app->binaryImage.width() <= 0 ||
+        app->binaryImage.height() <= 0)
+    {
+        set_status(
+            app,
+            "Ошибка: нет бинарного изображения"
+        );
+
+        return;
+    }
+
+    set_status(
+        app,
+        "Инверсия изображения..."
+    );
+
+    // Выполняем инверсию.
+    app->binaryImage.invert();
+
+    show_binary_image(app);
+
+    app->currentStage = "inverted";
+
+    set_status(
+        app,
+        "Готово: изображение инвертировано"
+    );
+}
+
+void on_invert_activated(
+    GSimpleAction*,
+    GVariant*,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    invert_image(app);
+}
+
+void thin_image(AppData* app)
+{
+    if (app->binaryImage.width() <= 0 ||
+        app->binaryImage.height() <= 0)
+    {
+        set_status(
+            app,
+            "Ошибка: нет бинарного изображения"
+        );
+
+        return;
+    }
+
+    set_status(
+        app,
+        "Утоньшение линий Zhang–Suen..."
+    );
+
+    app->binaryImage.zhangSuenThinning();
+
+    show_binary_image(app);
+    app->currentStage = "thinned";
+
+    set_status(
+        app,
+        "Готово: линии утоньшены"
+    );
+}
+
+static void save_matrix(AppData* app)
+{
+    if (app->binaryImage.width() <= 0 ||
+        app->binaryImage.height() <= 0)
+    {
+        set_status(
+            app,
+            "Ошибка: нет матрицы для сохранения"
+        );
+        return;
+    }
+
+    namespace fs = std::filesystem;
+
+    try
+    {
+        fs::path directory =
+            fs::current_path() / "results";
+
+        fs::create_directories(directory);
+
+        auto now = std::chrono::system_clock::now();
+
+        auto timeT =
+            std::chrono::system_clock::to_time_t(now);
+
+        std::tm localTime{};
+        localtime_s(&localTime, &timeT);
+
+        std::ostringstream timestamp;
+
+        timestamp << std::put_time(
+            &localTime,
+            "%Y-%m-%d_%H-%M-%S"
+        );
+
+        std::string filename =
+            timestamp.str() + "_" +
+            app->currentStage + ".txt";
+
+        fs::path filePath =
+            directory / filename;
+
+        if (!app->binaryImage.saveToTextFile(
+            filePath.string()))
+        {
+            set_status(
+                app,
+                "Ошибка: не удалось сохранить матрицу"
+            );
+            return;
+        }
+
+        set_status(
+            app,
+            "Матрица сохранена: " +
+            filePath.string()
+        );
+    }
+    catch (const fs::filesystem_error&)
+    {
+        set_status(
+            app,
+            "Ошибка при создании каталога сохранения"
+        );
+    }
+}
+
+void on_thinning_activated(
+    GSimpleAction*,
+    GVariant*,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    thin_image(app);
+}
+
+void on_test_activated(
+    GSimpleAction*,
+    GVariant*,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    auto components =
+        app->binaryImage.findComponents();
+
+    for (size_t i = 0; i < components.size(); ++i)
+    {
+        const auto& c = components[i];
+
+        g_print(
+            "Component %zu: "
+            "x=%d..%d, "
+            "y=%d..%d, "
+            "width=%d, "
+            "height=%d, "
+            "pixels=%d\n",
+            i,
+            c.minX,
+            c.maxX,
+            c.minY,
+            c.maxY,
+            c.width,
+            c.height,
+            c.pixelCount
+        );
+    }
+}
+
+void remove_noise(AppData* app)
+{
+    if (app->binaryImage.width() <= 0 ||
+        app->binaryImage.height() <= 0)
+    {
+        set_status(
+            app,
+            "Ошибка: нет бинарного изображения"
+        );
+
+        return;
+    }
+
+    set_status(
+        app,
+        "Удаление шума..."
+    );
+
+    auto componentsBefore =
+        app->binaryImage.findComponents();
+
+    app->binaryImage =
+        app->binaryImage.removeNoise();
+
+    auto componentsAfter =
+        app->binaryImage.findComponents();
+
+    int removed =
+        static_cast<int>(
+            componentsBefore.size()
+            ) -
+        static_cast<int>(
+            componentsAfter.size()
+            );
+
+    show_binary_image(app);
+    app->currentStage = "filtered";
+
+    set_status(
+        app,
+        "Готово: удалено компонент: " +
+        std::to_string(removed)
+    );
+}
+
+void on_remove_noise_activated(
+    GSimpleAction*,
+    GVariant*,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    remove_noise(app);
+
+}
+
+static void show_about(
+    AppData* app
+)
+{
+    GtkWidget* dialog =
+        gtk_about_dialog_new();
+
+
+    gtk_window_set_transient_for(
+        GTK_WINDOW(dialog),
+        GTK_WINDOW(app->window)
+    );
+
+
+    gtk_window_set_modal(
+        GTK_WINDOW(dialog),
+        TRUE
+    );
+
+
+    gtk_about_dialog_set_program_name(
+        GTK_ABOUT_DIALOG(dialog),
+        "BMP Image Processor"
+    );
+
+
+    gtk_about_dialog_set_version(
+        GTK_ABOUT_DIALOG(dialog),
+        "1.0"
+    );
+
+
+    gtk_about_dialog_set_comments(
+        GTK_ABOUT_DIALOG(dialog),
+        "Программа для загрузки, "
+        "бинаризации и предварительной "
+        "обработки BMP-изображений."
+    );
+
+
+    gtk_about_dialog_set_website(
+        GTK_ABOUT_DIALOG(dialog),
+        "https://github.com/"
+    );
+
+
+    gtk_about_dialog_set_website_label(
+        GTK_ABOUT_DIALOG(dialog),
+        "Проект"
+    );
+
+
+    gtk_window_present(
+        GTK_WINDOW(dialog)
+    );
+}
+
+
+static void on_about_activated(
+    GSimpleAction* action,
+    GVariant* parameter,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    show_about(app);
+}
+
+static void on_save_activated(
+    GSimpleAction* action,
+    GVariant* parameter,
+    gpointer userData
+)
+{
+    auto* app =
+        static_cast<AppData*>(userData);
+
+    save_matrix(app);
+}
+
+
+static void on_matrix_file_selected(
+    GObject* sourceObject,
+    GAsyncResult* result,
+    gpointer userData
+)
+{
+    auto* app = static_cast<AppData*>(userData);
+
+    GError* error = nullptr;
+
+    GFile* file =
+        gtk_file_dialog_open_finish(
+            GTK_FILE_DIALOG(sourceObject),
+            result,
+            &error
+        );
+
+    if (file == nullptr)
+    {
+        if (error != nullptr)
+        {
+            g_error_free(error);
+        }
+
+        return;
+    }
+
+    char* filepath =
+        g_file_get_path(file);
+
+    if (filepath == nullptr)
+    {
+        g_object_unref(file);
+        set_status(app, "Ошибка: не удалось получить путь к файлу");
+        return;
+    }
+
+    if (!app->binaryImage.loadFromTextFile(filepath))
+    {
+        set_status(
+            app,
+            "Ошибка: файл не является корректной бинарной матрицей"
+        );
+
+        g_free(filepath);
+        g_object_unref(file);
+        return;
+    }
+
+    // Запоминаем загруженный файл и этап обработки.
+    app->currentFilePath = filepath;
+
+    std::string filename =
+        std::filesystem::path(filepath).filename().string();
+
+    std::string stage = "loaded";
+
+    const std::vector<std::pair<std::string, std::string>> stages = {
+        { "_binarized.txt", "binarized" },
+        { "_filtered.txt", "filtered" },
+        { "_inverted.txt", "inverted" },
+        { "_thinned.txt", "thinned" }
+    };
+
+    for (const auto& item : stages)
+    {
+        if (filename.size() >= item.first.size() &&
+            filename.compare(
+                filename.size() - item.first.size(),
+                item.first.size(),
+                item.first
+            ) == 0)
+        {
+            stage = item.second;
+            break;
+        }
+    }
+
+    app->currentStage = stage;
+
+    show_binary_image(app);
+
+    set_status(
+        app,
+        "Загружена матрица: " +
+        filename +
+        " (" +
+        std::to_string(app->binaryImage.width()) +
+        " × " +
+        std::to_string(app->binaryImage.height()) +
+        ")"
+    );
+
+    g_free(filepath);
+    g_object_unref(file);
+}
+
+
+static void open_matrix_file(AppData* app)
+{
+    GtkFileDialog* dialog =
+        gtk_file_dialog_new();
+
+    gtk_file_dialog_set_title(
+        dialog,
+        "Открыть бинарную матрицу"
+    );
+
+    GtkFileFilter* filter =
+        gtk_file_filter_new();
+
+    gtk_file_filter_set_name(
+        filter,
+        "Текстовые файлы матриц (*.txt)"
+    );
+
+    gtk_file_filter_add_pattern(
+        filter,
+        "*.txt"
+    );
+
+    GListStore* filters =
+        g_list_store_new(GTK_TYPE_FILE_FILTER);
+
+    g_list_store_append(filters, filter);
+
+    gtk_file_dialog_set_filters(
+        dialog,
+        G_LIST_MODEL(filters)
+    );
+
+    gtk_file_dialog_open(
+        dialog,
+        GTK_WINDOW(app->window),
+        nullptr,
+        on_matrix_file_selected,
+        app
+    );
+
+    g_object_unref(filters);
+    g_object_unref(filter);
+    g_object_unref(dialog);
+}
+
+static void on_open_matrix_activated(
+    GSimpleAction* action,
+    GVariant* parameter,
+    gpointer userData
+)
+{
+    auto* app = static_cast<AppData*>(userData);
+
+    open_matrix_file(app);
+}
+
+
+
+
+// ------------------------------------------------------------
+// Кнопка "Выход"
+// ------------------------------------------------------------
+
+void on_exit_activated(
+    GSimpleAction*,
+    GVariant*,
+    gpointer userData
+)
+{
+    AppData* app =
+        static_cast<AppData*>(userData);
+
+    gtk_window_destroy(
+        GTK_WINDOW(app->window)
+    );
+}
+
+static void on_exit_clicked(
+    GtkButton* button,
+    gpointer user_data
+)
+{
+    AppData* app =
+        static_cast<AppData*>(user_data);
+
+
+    gtk_window_destroy(
+        GTK_WINDOW(app->window)
+    );
+}
+
+
+GtkWidget* create_preprocessing_menu(AppData* app)
+{
+    GSimpleActionGroup* actionGroup =
+        g_simple_action_group_new();
+
+    GSimpleAction* invertAction =
+        g_simple_action_new("invert", nullptr);
+
+    g_signal_connect(
+        invertAction,
+        "activate",
+        G_CALLBACK(on_invert_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actionGroup),
+        G_ACTION(invertAction)
+    );
+
+    GSimpleAction* testAction =
+        g_simple_action_new("test", nullptr);
+
+    g_signal_connect(
+        testAction,
+        "activate",
+        G_CALLBACK(on_test_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actionGroup),
+        G_ACTION(testAction)
+    );
+
+    GSimpleAction* removeNoiseAction =
+        g_simple_action_new(
+            "remove_noise",
+            nullptr
+        );
+
+    g_signal_connect(
+        removeNoiseAction,
+        "activate",
+        G_CALLBACK(on_remove_noise_activated),
+        app
+    );
+
+
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actionGroup),
+        G_ACTION(removeNoiseAction)
+    );
+
+    GSimpleAction* thinningAction =
+        g_simple_action_new(
+            "thinning",
+            nullptr
+        );
+
+    g_signal_connect(
+        thinningAction,
+        "activate",
+        G_CALLBACK(on_thinning_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actionGroup),
+        G_ACTION(thinningAction)
+    );
+
+    GMenu* menu = g_menu_new();
+
+    g_menu_append(
+        menu,
+        "Инверсия",
+        "preprocess.invert"
+    );
+
+    g_menu_append(
+        menu,
+        "Тест",
+        "preprocess.test"
+    );
+
+    g_menu_append(
+        menu,
+        "Удаление шума",
+        "preprocess.remove_noise"
+    );
+
+    g_menu_append(
+        menu,
+        "Утоньшение линий",
+        "preprocess.thinning"
+    );
+
+    GtkWidget* menuButton =
+        gtk_menu_button_new();
+
+    gtk_menu_button_set_label(
+        GTK_MENU_BUTTON(menuButton),
+        "Предварительная обработка"
+    );
+
+    gtk_menu_button_set_menu_model(
+        GTK_MENU_BUTTON(menuButton),
+        G_MENU_MODEL(menu)
+    );
+
+    gtk_widget_insert_action_group(
+        menuButton,
+        "preprocess",
+        G_ACTION_GROUP(actionGroup)
+    );
+
+    g_object_unref(menu);
+    g_object_unref(invertAction);
+    g_object_unref(testAction);
+    g_object_unref(removeNoiseAction);
+    g_object_unref(actionGroup);
+    g_object_unref(thinningAction);
+
+    return menuButton;
+}
+
+GSimpleActionGroup* create_app_actions(AppData* app)
+{
+    GSimpleActionGroup* actions =
+        g_simple_action_group_new();
+
+    // ---------------------------------------------------------
+    // Открыть
+    // ---------------------------------------------------------
+
+    GSimpleAction* openAction =
+        g_simple_action_new(
+            "open",
+            nullptr
+        );
+
+    g_signal_connect(
+        openAction,
+        "activate",
+        G_CALLBACK(on_open_action),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(openAction)
+    );
+
+    GSimpleAction* exit_action =
+        g_simple_action_new(
+            "exit",
+            nullptr
+        );
+
+    g_signal_connect(
+        exit_action,
+        "activate",
+        G_CALLBACK(on_exit_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(exit_action)
+    );
+
+    GSimpleAction* saveAction =
+        g_simple_action_new(
+            "save",
+            nullptr
+        );
+
+    g_signal_connect(
+        saveAction,
+        "activate",
+        G_CALLBACK(on_save_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(saveAction)
+    );
+
+    GSimpleAction* openMatrixAction =
+        g_simple_action_new(
+            "open_matrix",
+            nullptr
+        );
+
+    g_signal_connect(
+        openMatrixAction,
+        "activate",
+        G_CALLBACK(on_open_matrix_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(openMatrixAction)
+    );
+
+    
+
+    // ---------------------------------------------------------
+    // Бинаризация
+    // ---------------------------------------------------------
+
+    GSimpleAction* binarizeAction =
+        g_simple_action_new(
+            "binarize",
+            nullptr
+        );
+
+    g_signal_connect(
+        binarizeAction,
+        "activate",
+        G_CALLBACK(on_binarize_action),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(binarizeAction)
+    );
+
+    // ---------------------------------------------------------
+    // Инверсия
+    // ---------------------------------------------------------
+
+    GSimpleAction* invertAction =
+        g_simple_action_new(
+            "invert",
+            nullptr
+        );
+
+    g_signal_connect(
+        invertAction,
+        "activate",
+        G_CALLBACK(on_invert_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(invertAction)
+    );
+
+    // ---------------------------------------------------------
+    // Удаление шума
+    // ---------------------------------------------------------
+
+    GSimpleAction* removeNoiseAction =
+        g_simple_action_new(
+            "remove_noise",
+            nullptr
+        );
+
+    g_signal_connect(
+        removeNoiseAction,
+        "activate",
+        G_CALLBACK(on_remove_noise_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(removeNoiseAction)
+    );
+
+    // ---------------------------------------------------------
+    // Утоньшение
+    // ---------------------------------------------------------
+
+    GSimpleAction* thinningAction =
+        g_simple_action_new(
+            "thinning",
+            nullptr
+        );
+
+    g_signal_connect(
+        thinningAction,
+        "activate",
+        G_CALLBACK(on_thinning_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(thinningAction)
+    );
+
+    // ---------------------------------------------------------
+    // Тест
+    // ---------------------------------------------------------
+
+    GSimpleAction* testAction =
+        g_simple_action_new(
+            "test",
+            nullptr
+        );
+
+    g_signal_connect(
+        testAction,
+        "activate",
+        G_CALLBACK(on_test_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(testAction)
+    );
+
+    GSimpleAction* about_action =
+        g_simple_action_new(
+            "about",
+            nullptr
+        );
+
+    g_signal_connect(
+        about_action,
+        "activate",
+        G_CALLBACK(on_about_activated),
+        app
+    );
+
+    g_action_map_add_action(
+        G_ACTION_MAP(actions),
+        G_ACTION(about_action)
+    );
+
+    // ---------------------------------------------------------
+    // Освобождение локальных ссылок
+    // ---------------------------------------------------------
+
+    g_object_unref(openAction);
+    g_object_unref(binarizeAction);
+    g_object_unref(invertAction);
+    g_object_unref(removeNoiseAction);
+    g_object_unref(thinningAction);
+    g_object_unref(testAction);
+    g_object_unref(openMatrixAction);
+    g_object_unref(saveAction);
+
+    return actions;
+}
+
+
+
+// ------------------------------------------------------------
+// Создание окна
+// ------------------------------------------------------------
+
+static GtkWidget* create_toolbar(
+    AppData* app
+)
+{
+    GtkWidget* toolbar =
+        gtk_box_new(
+            GTK_ORIENTATION_HORIZONTAL,
+            6
+        );
+
+    gtk_widget_set_margin_top(
+        toolbar,
+        6
+    );
+
+    gtk_widget_set_margin_bottom(
+        toolbar,
+        6
+    );
+
+    gtk_widget_set_margin_start(
+        toolbar,
+        6
+    );
+
+    gtk_widget_set_margin_end(
+        toolbar,
+        6
+    );
+
+
+    // --------------------------------------------------------
+    // Открыть
+    // --------------------------------------------------------
+
+    GtkWidget* open_button =
+        gtk_button_new_from_icon_name("document-open-symbolic");
+
+    gtk_actionable_set_action_name(
+        GTK_ACTIONABLE(open_button),
+        "app.open"
+    );
+
+    gtk_widget_set_size_request(
+        open_button,
+        40,
+        40
+    );
+
+    gtk_widget_set_tooltip_text(
+        open_button,
+        "Открыть BMP"
+    );
+
+    gtk_box_append(
+        GTK_BOX(toolbar),
+        open_button
+    );
+
+
+    // --------------------------------------------------------
+    // Сохранить
+    // --------------------------------------------------------
+
+    GtkWidget* save_button =
+        gtk_button_new_from_icon_name("document-save-symbolic");
+
+    gtk_actionable_set_action_name(
+        GTK_ACTIONABLE(save_button),
+        "app.save"
+    );
+
+    gtk_widget_set_size_request(
+        save_button,
+        40,
+        40
+    );
+
+    gtk_widget_set_tooltip_text(
+        save_button,
+        "Сохранить матрицу"
+    );
+
+    gtk_box_append(
+        GTK_BOX(toolbar),
+        save_button
+    );
+
+
+    // --------------------------------------------------------
+    // Бинаризовать
+    // --------------------------------------------------------
+
+    GtkWidget* binarize_button =
+        gtk_button_new_from_icon_name("view-grid-symbolic");
+
+    gtk_actionable_set_action_name(
+        GTK_ACTIONABLE(binarize_button),
+        "app.binarize"
+    );
+
+    gtk_widget_set_size_request(
+        binarize_button,
+        40,
+        40
+    );
+
+    gtk_widget_set_tooltip_text(
+        binarize_button,
+        "Бинаризовать BMP"
+    );
+
+    gtk_box_append(
+        GTK_BOX(toolbar),
+        binarize_button
+    );
+
+
+    // --------------------------------------------------------
+    // Инверсия
+    // --------------------------------------------------------
+
+
+    GtkWidget* invert_button =
+        gtk_button_new_from_icon_name("view-refresh-symbolic");
+
+    gtk_actionable_set_action_name(
+        GTK_ACTIONABLE(invert_button),
+        "app.invert"
+    );
+
+    gtk_widget_set_size_request(
+        invert_button,
+        40,
+        40
+    );
+
+    gtk_widget_set_tooltip_text(
+        invert_button,
+        "Инверсия"
+    );
+
+    gtk_box_append(
+        GTK_BOX(toolbar),
+        invert_button
+    );
+
+
+    // --------------------------------------------------------
+    // Удаление шума
+    // --------------------------------------------------------
+
+
+    GtkWidget* remove_noise_button =
+        gtk_button_new_from_icon_name("edit-clear-symbolic");
+
+    gtk_actionable_set_action_name(
+        GTK_ACTIONABLE(remove_noise_button),
+        "app.remove_noise"
+    );
+
+    gtk_widget_set_size_request(
+        remove_noise_button,
+        40,
+        40
+    );
+
+    gtk_widget_set_tooltip_text(
+        remove_noise_button,
+        "Удаление шума"
+    );
+
+    gtk_box_append(
+        GTK_BOX(toolbar),
+        remove_noise_button
+    );
+    
+
+
+    // --------------------------------------------------------
+    // Утоньшение
+    // --------------------------------------------------------
+
+    GtkWidget* thinning_button =
+        gtk_button_new_from_icon_name("edit-select-all-symbolic");
+
+    gtk_actionable_set_action_name(
+        GTK_ACTIONABLE(thinning_button),
+        "app.thinning"
+    );
+
+    gtk_widget_set_size_request(
+        thinning_button,
+        40,
+        40
+    );
+
+    gtk_widget_set_tooltip_text(
+        thinning_button,
+        "Утоньшение"
+    );
+
+    gtk_box_append(
+        GTK_BOX(toolbar),
+        thinning_button
+    );
+
+
+    return toolbar;
+}
+
+
+static void activate(
+    GtkApplication* application,
+    gpointer user_data
+)
+{
+    auto* app =
+        new AppData();
+
+
+    // --------------------------------------------------------
+    // Главное окно
+    // --------------------------------------------------------
+
+    app->window =
+        gtk_application_window_new(
+            application
+        );
+
+
+    gtk_window_set_title(
+        GTK_WINDOW(app->window),
+        "BMP Image Processor"
+    );
+
+
+    gtk_window_set_default_size(
+        GTK_WINDOW(app->window),
+        1000,
+        700
+    );
+
+
+    // --------------------------------------------------------
+    // Actions приложения
+    // --------------------------------------------------------
+
+    GSimpleActionGroup* actions =
+        create_app_actions(app);
+
+
+    gtk_widget_insert_action_group(
+        app->window,
+        "app",
+        G_ACTION_GROUP(actions)
+    );
+
+
+    g_object_unref(actions);
+
+
+    // --------------------------------------------------------
+    // Главный контейнер
+    // --------------------------------------------------------
+
+    GtkWidget* main_box =
+        gtk_box_new(
+            GTK_ORIENTATION_VERTICAL,
+            0
+        );
+
+
+    gtk_window_set_child(
+        GTK_WINDOW(app->window),
+        main_box
+    );
+
+
+    // --------------------------------------------------------
+    // Главное меню
+    // --------------------------------------------------------
+
+    GtkWidget* menu_bar =
+        create_main_menu(app);
+
+
+    gtk_box_append(
+        GTK_BOX(main_box),
+        menu_bar
+    );
+
+
+    // --------------------------------------------------------
+    // Панель кнопок
+    // --------------------------------------------------------
+
+    GtkWidget* toolbar =
+        create_toolbar(app);
+
+
+    gtk_box_append(
+        GTK_BOX(main_box),
+        toolbar
+    );
+
+
+    // --------------------------------------------------------
+    // Область предпросмотра
+    // --------------------------------------------------------
+
+    app->scrolled =
+        gtk_scrolled_window_new();
+
+
+    gtk_widget_set_hexpand(
+        app->scrolled,
+        TRUE
+    );
+
+
+    gtk_widget_set_vexpand(
+        app->scrolled,
+        TRUE
+    );
+
+
+    gtk_box_append(
+        GTK_BOX(main_box),
+        app->scrolled
+    );
+
+
+    // --------------------------------------------------------
+    // GtkPicture
+    // --------------------------------------------------------
+
+    app->picture =
+        gtk_picture_new();
+
+
+    gtk_picture_set_can_shrink(
+        GTK_PICTURE(app->picture),
+        TRUE
+    );
+
+
+    gtk_picture_set_content_fit(
+        GTK_PICTURE(app->picture),
+        GTK_CONTENT_FIT_CONTAIN
+    );
+
+
+    gtk_widget_set_hexpand(
+        app->picture,
+        TRUE
+    );
+
+
+    gtk_widget_set_vexpand(
+        app->picture,
+        TRUE
+    );
+
+
+    gtk_scrolled_window_set_child(
+        GTK_SCROLLED_WINDOW(app->scrolled),
+        app->picture
+    );
+
+
+    // --------------------------------------------------------
+    // Status bar
+    // --------------------------------------------------------
+
+    app->statusLabel =
+        gtk_label_new(
+            "Готово"
+        );
+
+
+    gtk_label_set_xalign(
+        GTK_LABEL(app->statusLabel),
+        0.0f
+    );
+
+
+    gtk_widget_set_margin_start(
+        app->statusLabel,
+        8
+    );
+
+
+    gtk_widget_set_margin_end(
+        app->statusLabel,
+        8
+    );
+
+
+    gtk_widget_set_margin_top(
+        app->statusLabel,
+        4
+    );
+
+
+    gtk_widget_set_margin_bottom(
+        app->statusLabel,
+        4
+    );
+
+
+    gtk_box_append(
+        GTK_BOX(main_box),
+        app->statusLabel
+    );
+
+
+    // --------------------------------------------------------
+    // Показываем окно
+    // --------------------------------------------------------
+
+    gtk_window_present(
+        GTK_WINDOW(app->window)
+    );
+}
+
+
+
+
+// ------------------------------------------------------------
+// main
+// ------------------------------------------------------------
+
+int main(
+    int argc,
+    char* argv[]
+)
+{
+    GtkApplication* application =
+        gtk_application_new(
+            "com.example.MyGtkApp",
+            G_APPLICATION_DEFAULT_FLAGS
+        );
+
+
+    g_signal_connect(
+        application,
+        "activate",
+        G_CALLBACK(activate),
+        nullptr
+    );
+
+
+    int status =
+        g_application_run(
+            G_APPLICATION(application),
+            argc,
+            argv
+        );
+
+
+    g_object_unref(application);
+
+
+    return status;
+}
+
+
