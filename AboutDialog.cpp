@@ -49,7 +49,7 @@ void show_about(
 
     gtk_about_dialog_set_program_name(
         GTK_ABOUT_DIALOG(dialog),
-        "BMP Image Processor"
+        "ИНДИАЛ: ИНтеллектуализированный ДИАЛоговый обработчик BMP-изображений"
     );
 
 
